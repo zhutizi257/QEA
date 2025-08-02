@@ -25,7 +25,9 @@ import pennylane as qml
 import torch
 import torch.nn as nn
 
+# 11111111111111
 device111 = "cpu"
+path = "./models"
 
 def create_qnode(q_device, n_qubits):
     dev = qml.device("default.qubit", wires=n_qubits)
@@ -304,10 +306,9 @@ class Framework:
         print("加载 WikiText-2 数据集")
 
         # 加载数据集
-        wikitext = load_dataset("wikitext", "wikitext-2-v1")
+        wikitext = load_dataset("wikitext", "wikitext-2-raw-v1", cache_dir="./data")
 
-        # 取部分数据用于训练（节省时间）
-        train_dataset_raw = load_dataset("wikitext", "wikitext-2-v1", split="train")
+        train_dataset_raw = wikitext["train"]
         val_dataset_raw = wikitext["validation"]
         test_dataset_raw = wikitext["test"]
 
@@ -357,7 +358,7 @@ class Framework:
 
     def load_model(self):
         print("加载分词")
-        tokenizer = AutoTokenizer.from_pretrained(self.args.model_name,cache_dir="./models")
+        tokenizer = AutoTokenizer.from_pretrained(self.args.model_name,cache_dir=path)
 
         # 设置pad_token_id（GPT2原本没有pad_token）
         if tokenizer.pad_token is None:
@@ -365,13 +366,13 @@ class Framework:
 
         print("加载模型")
         with count_time("Loading model"):
-            config = AutoConfig.from_pretrained(self.args.model_name,cache_dir="./models")
+            config = AutoConfig.from_pretrained(self.args.model_name,cache_dir=path)
 
             model = AutoModelForCausalLM.from_pretrained(
                 self.args.model_name,
                 config=config,
                 torch_dtype=torch.float32,  # 强制float32
-                cache_dir="./models",
+                cache_dir=path,
             )
 
             # model = AutoModelForCausalLM.from_pretrained(
