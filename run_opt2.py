@@ -357,7 +357,7 @@ class Framework:
 
     def load_model(self):
         print("加载分词")
-        tokenizer = AutoTokenizer.from_pretrained(self.args.model_name)
+        tokenizer = AutoTokenizer.from_pretrained(self.args.model_name,cache_dir="./models")
 
         # 设置pad_token_id（GPT2原本没有pad_token）
         if tokenizer.pad_token is None:
@@ -365,13 +365,13 @@ class Framework:
 
         print("加载模型")
         with count_time("Loading model"):
-            config = AutoConfig.from_pretrained(self.args.model_name)
-
+            config = AutoConfig.from_pretrained(self.args.model_name,cache_dir="./models")
 
             model = AutoModelForCausalLM.from_pretrained(
                 self.args.model_name,
                 config=config,
                 torch_dtype=torch.float32,  # 强制float32
+                cache_dir="./models",
             )
 
             # model = AutoModelForCausalLM.from_pretrained(
