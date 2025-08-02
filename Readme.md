@@ -16,7 +16,7 @@ pip install pennylane-lightning-gpu
 
 2️⃣
 
-根据你的CUDA版本安装CuPy
+根据张的CUDA版本安装CuPy
 
 CUDA 11.x
 
