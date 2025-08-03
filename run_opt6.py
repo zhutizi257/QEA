@@ -26,9 +26,16 @@ import torch
 import torch.nn as nn
 
 # device111 = "cpu"
+# name = "facebook/opt-1.3b"
+# path = "./models"
+# wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
+# q = "default.qubit"
+
+
 device111 = "cuda"
-val_sample_ratio = 0.05
+name = "/home/zhangchenhao/project/pretrained_model/Opt"
 wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
+q = "lightning.gpu"
 
 def create_qnode(q_device, n_qubits, enable_gpu_quantum=True):
     if enable_gpu_quantum and q_device == "lightning.gpu":
@@ -387,7 +394,7 @@ class Framework:
         val_dataset_raw = val_dataset_raw.select(indices)
 
         indices = random.sample(range(test_size), test_sample_size)
-        test_dataset_raw = val_dataset_raw.select(indices)
+        test_dataset_raw = test_dataset_raw.select(indices)
 
         print(f"训练样本数量: {len(train_dataset_raw)}")
         print(f"验证样本数量: {len(val_dataset_raw)}")
