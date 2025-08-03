@@ -25,16 +25,16 @@ import pennylane as qml
 import torch
 import torch.nn as nn
 
-device111 = "cpu"
-name = "facebook/opt-1.3b"
-path = "./models"
-wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
-q = "default.qubit"
+# device111 = "cpu"
+# name = "facebook/opt-1.3b"
+# path = "./models"
+# wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
+# q = "default.qubit"
 
-# device111 = "cuda"
-# name = "/home/zhangchenhao/project/pretrained_model/Opt"
-# wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
-# q = "lightning.gpu"
+device111 = "cuda"
+name = "/home/zhangchenhao/project/pretrained_model/Opt"
+wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
+q = "lightning.gpu"
 
 val_sample_ratio = 0.05
 
