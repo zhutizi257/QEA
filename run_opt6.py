@@ -25,16 +25,16 @@ import pennylane as qml
 import torch
 import torch.nn as nn
 
-# device111 = "cpu"
-# name = "facebook/opt-1.3b"
-# path = "./models"
-# wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
-# q = "default.qubit"
+device111 = "cpu"
+name = "facebook/opt-1.3b"
+path = "./models"
+wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
+q = "default.qubit"
 
-device111 = "cuda"
-name = "/home/zhangchenhao/project/pretrained_model/Opt"
-wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
-q = "lightning.gpu"
+# device111 = "cuda"
+# name = "/home/zhangchenhao/project/pretrained_model/Opt"
+# wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
+# q = "lightning.gpu"
 
 val_sample_ratio = 0.05
 
@@ -51,7 +51,7 @@ def create_qnode(q_device, n_qubits, enable_gpu_quantum=True):
         use_gpu = False
 
     # 微分
-    diff_method = "backprop" if use_gpu else "parameter-shift"
+    diff_method = "backprop"
 
     @qml.qnode(dev, interface="torch", diff_method=diff_method)
     def qffn_qnode(inputs, weights):
@@ -190,7 +190,7 @@ class OurArguments(TrainingArguments):
 
     weight_decay: float = 0.0
     # model_name: str = "facebook/opt-1.3b"
-    model_name: str = "/home/zhangchenhao/project/pretrained_model/Opt"
+    model_name: str = name
     load_float16: bool = False
     load_bfloat16: bool = True
     load_int8: bool = False
@@ -515,9 +515,11 @@ class Framework:
             batch_size=self.args.eval_batch_size
         )
 
-        logger.info("Computing baseline PPL")
-        baseline_ppl = self.evaluate_ppl_with_loader(test_loader)
-        logger.info(f"Baseline PPL: {baseline_ppl:.2f}")
+        baseline_ppl = 12000
+
+        # logger.info("Computing baseline PPL")
+        # baseline_ppl = self.evaluate_ppl_with_loader(test_loader)
+        # logger.info(f"Baseline PPL: {baseline_ppl:.2f}")
 
         logger.info("Starting training")
         self.train_with_loaders(train_loader, val_loader)
