@@ -37,6 +37,8 @@ name = "/home/zhangchenhao/project/pretrained_model/Opt"
 wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
 q = "lightning.gpu"
 
+val_sample_ratio = 0.05
+
 def create_qnode(q_device, n_qubits, enable_gpu_quantum=True):
     if enable_gpu_quantum and q_device == "lightning.gpu":
         try:
