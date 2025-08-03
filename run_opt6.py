@@ -31,7 +31,6 @@ import torch.nn as nn
 # wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
 # q = "default.qubit"
 
-
 device111 = "cuda"
 name = "/home/zhangchenhao/project/pretrained_model/Opt"
 wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
