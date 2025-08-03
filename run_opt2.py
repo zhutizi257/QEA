@@ -1,3 +1,4 @@
+# from pennylane_lightning.lightning_gpu import LightningGPU
 import math
 import os
 # os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
@@ -25,7 +26,8 @@ import pennylane as qml
 import torch
 import torch.nn as nn
 
-device111 = "cpu"
+# device111 = "cpu"
+device111 = "cuda"
 
 def create_qnode(q_device, n_qubits):
     dev = qml.device("default.qubit", wires=n_qubits)
@@ -118,7 +120,8 @@ class OurArguments(TrainingArguments):
     result_file: str = None
 
     weight_decay: float = 0.0
-    model_name: str = "facebook/opt-1.3b"
+    # model_name: str = "facebook/opt-1.3b"
+    model_name: str = "/home/zhangchenhao/project/pretrained_model/Opt"
     load_float16: bool = False
     load_bfloat16: bool = True
     load_int8: bool = False
@@ -304,10 +307,13 @@ class Framework:
         print("加载 WikiText-2 数据集")
 
         # 加载数据集
-        wikitext = load_dataset("wikitext", "wikitext-2-v1")
-
+        # wikitext = load_dataset("wikitext", "wikitext-2-v1")
+        # wikitext = load_dataset("wikitext", "wikitext-2-v1", data_dir="/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1")
+        wikitext = load_dataset("/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1")
+        
         # 取部分数据用于训练（节省时间）
-        train_dataset_raw = load_dataset("wikitext", "wikitext-2-v1", split="train")
+        # train_dataset_raw = load_dataset("wikitext", "wikitext-2-v1", split="train")
+        train_dataset_raw = wikitext["train"]
         val_dataset_raw = wikitext["validation"]
         test_dataset_raw = wikitext["test"]
 
@@ -386,6 +392,15 @@ class Framework:
             device = torch.device(device111)
             model = model.to(device)
             model.eval()
+
+        # 打印模型设备信息
+        print(f"🔍 模型设备检查:")
+        print(f"   - 目标设备: {device}")
+        print(f"   - 模型实际设备: {next(model.parameters()).device}")
+        print(f"   - CUDA是否可用: {torch.cuda.is_available()}")
+        if torch.cuda.is_available():
+            print(f"   - 当前CUDA设备: {torch.cuda.current_device()}")
+            print(f"   - GPU名称: {torch.cuda.get_device_name()}")
 
         # 量子-经典混合改造
         if self.args.use_quantum:
