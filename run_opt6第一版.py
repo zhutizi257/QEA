@@ -30,6 +30,7 @@ import torch.nn as nn
 # path = "./models"
 # wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
 # q = "default.qubit"
+# degree = "float32"
 
 device111 = "cuda"
 name = "/home/zhangchenhao/project/pretrained_model/Opt"
@@ -39,16 +40,8 @@ q = "lightning.gpu"
 val_sample_ratio = 0.05
 
 def create_qnode(q_device, n_qubits, enable_gpu_quantum=True):
-    if enable_gpu_quantum and q_device == "lightning.gpu":
-        try:
-            dev = qml.device('lightning.gpu', wires=n_qubits)
-            use_gpu = True
-        except Exception as e:
-            dev = qml.device("default.qubit", wires=n_qubits)
-            use_gpu = False
-    else:
-        dev = qml.device(q_device, wires=n_qubits)
-        use_gpu = False
+    dev = qml.device(q, wires=n_qubits)
+    use_gpu = True
 
     # 微分
     diff_method = "backprop"
@@ -79,6 +72,7 @@ def create_qnode(q_device, n_qubits, enable_gpu_quantum=True):
     return qffn_qnode, use_gpu
 
 class QuantumFFN(nn.Module):
+
     def __init__(self, d_model, n_qubits, q_device="lightning.gpu", enable_gpu_quantum=True):
         super().__init__()
         self.d_model = d_model
@@ -95,6 +89,38 @@ class QuantumFFN(nn.Module):
         for param in self.quantum_layer.parameters():
             param.requires_grad = True
 
+    def to(self, *args, **kwargs):
+        self = super().to(*args, **kwargs)
+
+        if len(args) > 0:
+            if isinstance(args[0], torch.dtype):
+                target_dtype = args[0]
+                for param in self.quantum_layer.parameters():
+                    param.data = param.data.to(target_dtype)
+            elif hasattr(args[0], 'dtype'):  # 如果是tensor，从中推断dtype
+                target_dtype = args[0].dtype
+                for param in self.quantum_layer.parameters():
+                    param.data = param.data.to(target_dtype)
+
+        if 'dtype' in kwargs:
+            target_dtype = kwargs['dtype']
+            for param in self.quantum_layer.parameters():
+                param.data = param.data.to(target_dtype)
+
+        return self
+
+    def half(self):
+        self = super().half()
+        for param in self.quantum_layer.parameters():
+            param.data = param.data.half()
+        return self
+
+    def float(self):
+        self = super().float()
+        for param in self.quantum_layer.parameters():
+            param.data = param.data.float()
+        return self
+
     def forward(self, x):
         orig_shape = x.shape[:-1]
         original_device = x.device
@@ -103,37 +129,14 @@ class QuantumFFN(nn.Module):
         # 输入投影
         x_proj = self.proj_in(x)
 
-        if self.use_gpu_quantum:
-            # GPU
-            flat_x = x_proj.view(-1, self.n_qubits)
-            try:
-                # GPU
-                q_out = self.quantum_layer(flat_x)
+        # GPU
+        flat_x = x_proj.view(-1, self.n_qubits)
 
-                if torch.is_complex(q_out):
-                    q_out = q_out.real
+        # GPU
+        q_out = self.quantum_layer(flat_x)
 
-            except Exception as e:
-                print(f"GPU失败，回到CPU: {e}")
-                # 回到CPU
-                flat_x_cpu = flat_x.cpu().float()
-                q_out_cpu = self.quantum_layer(flat_x_cpu)
-
-                if torch.is_complex(q_out_cpu):
-                    q_out_cpu = q_out_cpu.real
-
-                q_out = q_out_cpu.to(device=original_device, dtype=original_dtype)
-        else:
-            # CPU
-            flat_x = x_proj.view(-1, self.n_qubits)
-            x_proj_cpu = flat_x.cpu().float()
-
-            q_out_cpu = self.quantum_layer(x_proj_cpu)
-
-            if torch.is_complex(q_out_cpu):
-                q_out_cpu = q_out_cpu.real
-
-            q_out = q_out_cpu.to(device=original_device, dtype=original_dtype)
+        if torch.is_complex(q_out):
+            q_out = q_out.real
 
         # 输出投影
         out = self.proj_out(q_out)
@@ -176,7 +179,7 @@ class OurArguments(TrainingArguments):
     quantum_ffn_strategy: str = "full"
     train_quantum_projections: bool = True
 
-    max_steps: int = 1000
+    max_steps: int = 10000
     train_batch_size: int = 2
     eval_batch_size: int = 2
     learning_rate: float = 5e-5
@@ -453,12 +456,18 @@ class Framework:
         with count_time("Loading model"):
             config = AutoConfig.from_pretrained(self.args.model_name)
 
-
-            model = AutoModelForCausalLM.from_pretrained(
-                self.args.model_name,
-                config=config,
-                torch_dtype=torch.float32,  # 强制float32
-            )
+            if degree=="float32":
+                model = AutoModelForCausalLM.from_pretrained(
+                    self.args.model_name,
+                    config=config,
+                    torch_dtype=torch.float32,
+                )
+            else:
+                model = AutoModelForCausalLM.from_pretrained(
+                    self.args.model_name,
+                    config=config,
+                    torch_dtype=torch.float16,
+                )
 
             # model = AutoModelForCausalLM.from_pretrained(
             #     self.args.model_name,
