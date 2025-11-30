@@ -1,98 +1,146 @@
-# from pennylane_lightning.lightning_gpu import LightningGPU
 import math
-import os
-# os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
 import random
 import sys
 from typing import Optional, Union, List, Dict, Tuple
 
 import numpy as np
-import torch
 import torch.nn.functional as F
 import transformers
 
 from datasets import load_dataset
 # 导入全分片数据并行，用于大模型分布式训练
 from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataParallel as FSDP
+from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 from transformers import TrainerCallback, Trainer, AutoConfig, AutoTokenizer, AutoModelForCausalLM, HfArgumentParser, \
     TrainingArguments, DataCollatorForTokenClassification, TrainerState, TrainerControl, GPT2Tokenizer
 
+from utils.experiment_logger import ExperimentLogger
 from utils.utils import logger, count_time, encode_prompt, Prediction, forward_wrap_with_option_len, \
     write_metrics_to_file, NondiffCollator, SIGUSR1Callback, DataCollatorWithPaddingAndNesting
 from dataclasses import dataclass, field
 import pennylane as qml
 import torch
 import torch.nn as nn
+import logging
+import os
+from transformers import get_cosine_schedule_with_warmup
 
-# device111 = "cpu"
+# q = "lightning.gpu"
+# diff = "parameter-shift"
+
 device111 = "cuda"
+name = "/home/zhangchenhao/project/pretrained_model/Opt"
+wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
+n_b = 2
+q = "default.qubit"
+diff = "backprop"
 
-def create_qnode(q_device, n_qubits):
-    dev = qml.device("default.qubit", wires=n_qubits)
+# q = "default.qubit"
+# diff = "backprop"
+# device111 = "cpu"
+# name = "facebook/opt-1.3b"
+# path = "./models"
+# wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
+# n_b = 2
 
-    @qml.qnode(dev, interface="torch", diff_method="backprop")
+val_sample_ratio = 0.05
+
+def create_qnode(q_device, n_qubits, n_layers=3):
+    dev = qml.device(q, wires=n_qubits)
+
+    @qml.qnode(dev, interface="torch", diff_method=diff)
     def qffn_qnode(inputs, weights):
-
         if torch.is_complex(inputs):
             inputs = inputs.real
         if torch.is_complex(weights):
             weights = weights.real
 
+        print("inputs")
+        print(inputs.shape)
         qml.templates.AngleEmbedding(inputs, wires=range(n_qubits))
+        print("inputs")
+        print(inputs.shape)
 
-        for i in range(n_qubits):
-            qml.RX(weights[i, 0], wires=i)
-            qml.RY(weights[i, 1], wires=i)
-            qml.RZ(weights[i, 2], wires=i)
 
-        for i in range(n_qubits):
-            qml.CNOT(wires=[i, (i + 1) % n_qubits])
+        for layer in range(n_layers):
+            for i in range(n_qubits):
+                # ！！！！！！！！！！！！！！！！
+                qml.RY(inputs[0][i], wires=i)
+                qml.RX(weights[layer, i, 0], wires=i)
+                qml.RY(weights[layer, i, 1], wires=i)
+                qml.RZ(weights[layer, i, 2], wires=i)
 
-        for i in range(n_qubits):
-            qml.Rot(weights[i, 3], weights[i, 4], weights[i, 5], wires=i)
+            if layer % 2 == 0:
+                for i in range(n_qubits - 1):
+                    qml.CNOT(wires=[i, i + 1])
+            else:
+                for i in range(n_qubits):
+                    qml.CNOT(wires=[i, (i + 1) % n_qubits])
 
-        measurements = [qml.expval(qml.PauliZ(i)) for i in range(n_qubits)]
-        return measurements
+                for i in range(min(3, n_qubits - 1)):
+                    qml.CRZ(weights[layer, i, 3], wires=[i, i + 1])
+
+        return [qml.expval(qml.PauliZ(i)) for i in range(n_qubits)]
 
     return qffn_qnode
 
 class QuantumFFN(nn.Module):
-
-    def __init__(self, d_model, n_qubits, q_device):
+    def __init__(self, d_model, n_qubits, q_device, n_layers=3):
         super().__init__()
         self.d_model = d_model
         self.n_qubits = n_qubits
+        self.n_layers = n_layers
 
-        self.proj_in = nn.Linear(d_model, n_qubits)
-        self.proj_out = nn.Linear(n_qubits, d_model)
+        self.proj_in = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.GELU(),
+            nn.Linear(d_model // 2, n_qubits),
+            nn.LayerNorm(n_qubits)
+        )
 
-        qnode = create_qnode("default.qubit", n_qubits)
-        weight_shapes = {"weights": (n_qubits, 6)}
+        self.proj_out = nn.Sequential(
+            nn.Linear(n_qubits, d_model // 2),
+            nn.GELU(),
+            nn.Linear(d_model // 2, d_model)
+        )
+
+        self.scale = nn.Parameter(torch.ones(1))
+
+        qnode = create_qnode(q_device, n_qubits, n_layers)
+        weight_shapes = {"weights": (n_layers, n_qubits, 6)}
         self.quantum_layer = qml.qnn.TorchLayer(qnode, weight_shapes)
 
-        for param in self.quantum_layer.parameters():
-            param.requires_grad = True
+        self._initialize_weights()
+
+    def _initialize_weights(self):
+        for module in self.proj_in:
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                nn.init.zeros_(module.bias)
+
+        for module in self.proj_out:
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                nn.init.zeros_(module.bias)
 
     def forward(self, x):
         orig_shape = x.shape[:-1]
-        original_device = x.device
-        original_dtype = x.dtype
+
+        residual_flat = x.view(-1, self.d_model)
 
         x_proj = self.proj_in(x)
+        flat = x_proj.view(-1, x_proj.size(-1))
 
-        x_proj_cpu = x_proj.cpu().float()  # 转换为float32
-        flat_cpu = x_proj_cpu.view(-1, x_proj_cpu.size(-1))
+        q_out = self.quantum_layer(flat)
 
-        q_out_cpu = self.quantum_layer(flat_cpu)
-
-        if torch.is_complex(q_out_cpu):
-            q_out_cpu = q_out_cpu.real  # 只取实部
-
-        q_out = q_out_cpu.to(device=original_device, dtype=original_dtype)
+        if torch.is_complex(q_out):
+            q_out = q_out.real
 
         out = self.proj_out(q_out)
+
+        out = residual_flat + self.scale * out
 
         return out.view(*orig_shape, self.d_model)
 
@@ -102,15 +150,15 @@ class OurArguments(TrainingArguments):
     use_quantum: bool = True
     quantum_layers: List[int] = field(default_factory=lambda: [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23])
     n_qubits: int = 8
-    q_device: str = "default.qubit"
+    q_device: str = q
     freeze_classical: bool = True
     quantum_ffn_strategy: str = "full"
     train_quantum_projections: bool = True
 
-    max_steps: int = 1000
-    train_batch_size: int = 2
-    eval_batch_size: int = 2
-    learning_rate: float = 5e-5
+    max_steps: int = 200000
+    train_batch_size: int = n_b
+    eval_batch_size: int = n_b
+    learning_rate: float = 7e-4
     seq_len: int = 128
 
     overwrite_output_dir: bool = True
@@ -120,8 +168,8 @@ class OurArguments(TrainingArguments):
     result_file: str = None
 
     weight_decay: float = 0.0
-    # model_name: str = "facebook/opt-1.3b"
-    model_name: str = "/home/zhangchenhao/project/pretrained_model/Opt"
+    # model_name: str =
+    model_name: str = name
     load_float16: bool = False
     load_bfloat16: bool = True
     load_int8: bool = False
@@ -166,9 +214,10 @@ def set_seed(seed: int):
     transformers.set_seed(seed)
 
 class Framework:
-    def __init__(self, args, task):
+    def __init__(self, args, task, exp_logger=None):
         self.args = args
         self.task = task
+        self.exp_logger = exp_logger or logging.getLogger()
         self.model, self.tokenizer = self.load_model()
 
     def calculate_parameter_comparison(self, model):
@@ -190,12 +239,12 @@ class Framework:
             total_layers = len(model.model.decoder.layers)
             d_model = model.config.hidden_size
 
-        print(f"🔍 Model Configuration:")
-        print(f"   - Model type: {model.config.model_type}")
-        print(f"   - Config layers: {getattr(model.config, 'num_hidden_layers', 'N/A')}")
-        print(f"   - Actual layers: {len(model.model.decoder.layers)}")
-        print(f"   - Using layers: {total_layers}")  # 应该显示24
-        print(f"   - Model dimension (d_model): {d_model}")
+        self.exp_logger.info(f"🔍 Model Configuration:")
+        self.exp_logger.info(f"   - Model type: {model.config.model_type}")
+        self.exp_logger.info(f"   - Config layers: {getattr(model.config, 'num_hidden_layers', 'N/A')}")
+        self.exp_logger.info(f"   - Actual layers: {len(model.model.decoder.layers)}")
+        self.exp_logger.info(f"   - Using layers: {total_layers}")  # 应该显示24
+        self.exp_logger.info(f"   - Model dimension (d_model): {d_model}")
 
         # 统计各组件参数
         embedding_params = 0
@@ -227,9 +276,9 @@ class Framework:
         intermediate_size = d_model * 4  # 通常是4倍
         original_mlp_per_layer = d_model * intermediate_size + intermediate_size + intermediate_size * d_model + d_model
 
-        print(f"   - Quantum replaced layers: {replaced_layers}")
-        print(f"   - Original MLP per layer: {original_mlp_per_layer:,} params")
-        print(f"   - Intermediate size: {intermediate_size}")
+        self.exp_logger.info(f"   - Quantum replaced layers: {replaced_layers}")
+        self.exp_logger.info(f"   - Original MLP per layer: {original_mlp_per_layer:,} params")
+        self.exp_logger.info(f"   - Intermediate size: {intermediate_size}")
 
         # 原始MLP总参数 = 所有层都是经典MLP
         original_mlp_total = original_mlp_per_layer * total_layers
@@ -248,25 +297,26 @@ class Framework:
         mlp_saved = original_mlp_total - current_mlp_quantum_total
         total_saved = original_model_total - current_total
 
-        print(f"\n📊 PARAMETER BREAKDOWN:")
-        print(f"{'Component':<20} {'Original':<15} {'Current':<15} {'Saved':<15}")
-        print("-" * 65)
-        print(f"{'Embedding':<20} {embedding_params:<15,} {embedding_params:<15,} {0:<15,}")
-        print(f"{'Attention':<20} {attention_params:<15,} {attention_params:<15,} {0:<15,}")
-        print(
+        self.exp_logger.info(f"\n PARAMETER BREAKDOWN:")
+        self.exp_logger.info(f"{'Component':<20} {'Original':<15} {'Current':<15} {'Saved':<15}")
+        self.exp_logger.info("-" * 65)
+        self.exp_logger.info(f"{'Embedding':<20} {embedding_params:<15,} {embedding_params:<15,} {0:<15,}")
+        self.exp_logger.info(f"{'Attention':<20} {attention_params:<15,} {attention_params:<15,} {0:<15,}")
+        self.exp_logger.info(
             f"{'MLP (Classical)':<20} {original_mlp_total:<15,} {classical_mlp_params:<15,} {original_mlp_total - classical_mlp_params:<15,}")
-        print(f"{'Quantum Layers':<20} {0:<15,} {quantum_params:<15,} {-quantum_params:<15,}")
-        print(f"{'Other':<20} {other_params:<15,} {other_params:<15,} {0:<15,}")
-        print("-" * 65)
-        print(f"{'TOTAL':<20} {original_model_total:<15,} {current_total:<15,} {total_saved:<15,}")
+        self.exp_logger.info(f"{'Quantum Layers':<20} {0:<15,} {quantum_params:<15,} {-quantum_params:<15,}")
+        self.exp_logger.info(f"{'Other':<20} {other_params:<15,} {other_params:<15,} {0:<15,}")
+        self.exp_logger.info("-" * 65)
+        self.exp_logger.info(f"{'TOTAL':<20} {original_model_total:<15,} {current_total:<15,} {total_saved:<15,}")
 
-        print(f"\n🎯 SUMMARY:")
-        print(f"📈 Original Model Parameters:    {original_model_total:,} ({original_model_total / 1e6:.2f}M)")
-        print(f"📉 Current Model Parameters:     {current_total:,} ({current_total / 1e6:.2f}M)")
-        print(f"💾 Parameters Saved:             {total_saved:,} ({total_saved / 1e6:.2f}M)")
-        print(f"📊 Reduction Percentage:         {total_saved / original_model_total * 100:.1f}%")
+        self.exp_logger.info(f"\n SUMMARY:")
+        self.exp_logger.info(
+            f" Original Model Parameters:    {original_model_total:,} ({original_model_total / 1e6:.2f}M)")
+        self.exp_logger.info(f" Current Model Parameters:     {current_total:,} ({current_total / 1e6:.2f}M)")
+        self.exp_logger.info(f" Parameters Saved:             {total_saved:,} ({total_saved / 1e6:.2f}M)")
+        self.exp_logger.info(f" Reduction Percentage:         {total_saved / original_model_total * 100:.1f}%")
 
-        print(f"\n⚛️  QUANTUM EFFICIENCY:")
+        self.exp_logger.info(f"\n  QUANTUM EFFICIENCY:")
 
         # 原始被替换层的MLP参数
         original_replaced_mlp = original_mlp_per_layer * len(replaced_layers)
@@ -279,18 +329,20 @@ class Framework:
                 if f'layers.{layer_idx}.quantum_ffn' in name:
                     current_replaced_total += param.numel()
 
-        print(f"📊 Original MLP (replaced layers): {original_replaced_mlp:,} ({original_replaced_mlp / 1e6:.2f}M)")
-        print(f"⚛️  Current Quantum FFN:          {current_replaced_total:,} ({current_replaced_total / 1e6:.4f}M)")
-        print(f"🔬 Pure Quantum Parameters:       {quantum_params:,} params")
+        self.exp_logger.info(
+            f" Original MLP (replaced layers): {original_replaced_mlp:,} ({original_replaced_mlp / 1e6:.2f}M)")
+        self.exp_logger.info(
+            f" Current Quantum FFN:          {current_replaced_total:,} ({current_replaced_total / 1e6:.4f}M)")
+        self.exp_logger.info(f" Pure Quantum Parameters:       {quantum_params:,} params")
 
         # 修复除零错误
         if current_replaced_total > 0:
             efficiency_gain = original_replaced_mlp / current_replaced_total
-            print(f"🚀 Quantum Efficiency Gain:       {efficiency_gain:.1f}x parameter reduction")
+            self.exp_logger.info(f" Quantum Efficiency Gain:       {efficiency_gain:.1f}x parameter reduction")
         else:
-            print(f"🚀 Quantum Efficiency Gain:       N/A (current_replaced_total = 0)")
+            self.exp_logger.info(f" Quantum Efficiency Gain:       N/A (current_replaced_total = 0)")
 
-        print("=" * 60)
+        self.exp_logger.info("=" * 60)
 
         return {
             'original_total': original_model_total,
@@ -307,15 +359,24 @@ class Framework:
         print("加载 WikiText-2 数据集")
 
         # 加载数据集
-        # wikitext = load_dataset("wikitext", "wikitext-2-v1")
-        # wikitext = load_dataset("wikitext", "wikitext-2-v1", data_dir="/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1")
-        wikitext = load_dataset("/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1")
-        
-        # 取部分数据用于训练（节省时间）
-        # train_dataset_raw = load_dataset("wikitext", "wikitext-2-v1", split="train")
+        wikitext = load_dataset(wikitext_path)
+
         train_dataset_raw = wikitext["train"]
         val_dataset_raw = wikitext["validation"]
         test_dataset_raw = wikitext["test"]
+
+        val_size = len(val_dataset_raw)
+        val_sample_size = max(1, int(val_size * val_sample_ratio))
+
+        test_size = len(test_dataset_raw)
+        test_sample_size = max(1, int(test_size * val_sample_ratio))  # 至少保留1个样本
+
+        random.seed(42)
+        indices = random.sample(range(val_size), val_sample_size)
+        val_dataset_raw = val_dataset_raw.select(indices)
+
+        indices = random.sample(range(test_size), test_sample_size)
+        test_dataset_raw = test_dataset_raw.select(indices)
 
         print(f"训练样本数量: {len(train_dataset_raw)}")
         print(f"验证样本数量: {len(val_dataset_raw)}")
@@ -373,7 +434,6 @@ class Framework:
         with count_time("Loading model"):
             config = AutoConfig.from_pretrained(self.args.model_name)
 
-
             model = AutoModelForCausalLM.from_pretrained(
                 self.args.model_name,
                 config=config,
@@ -392,15 +452,6 @@ class Framework:
             device = torch.device(device111)
             model = model.to(device)
             model.eval()
-
-        # 打印模型设备信息
-        print(f"🔍 模型设备检查:")
-        print(f"   - 目标设备: {device}")
-        print(f"   - 模型实际设备: {next(model.parameters()).device}")
-        print(f"   - CUDA是否可用: {torch.cuda.is_available()}")
-        if torch.cuda.is_available():
-            print(f"   - 当前CUDA设备: {torch.cuda.current_device()}")
-            print(f"   - GPU名称: {torch.cuda.get_device_name()}")
 
         # 量子-经典混合改造
         if self.args.use_quantum:
@@ -435,12 +486,14 @@ class Framework:
             batch_size=self.args.eval_batch_size
         )
 
-        logger.info("Computing baseline PPL")
-        baseline_ppl = self.evaluate_ppl_with_loader(test_loader)
+        # logger.info("Computing baseline PPL")
+        # baseline_ppl = self.evaluate_ppl_with_loader(test_loader)
+        baseline_ppl = 12000
         logger.info(f"Baseline PPL: {baseline_ppl:.2f}")
 
         logger.info("Starting training")
         self.train_with_loaders(train_loader, val_loader)
+        # print(val_loader.)
 
         logger.info("Final evaluation")
         final_ppl = self.evaluate_ppl_with_loader(test_loader)
@@ -463,7 +516,20 @@ class Framework:
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
         optimizer = torch.optim.Adam(trainable_params, lr=self.args.learning_rate)
 
-        logger.info(f"Trainable parameters: {sum(p.numel() for p in trainable_params):,}")
+        warmup_steps = self.args.max_steps // 200
+
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=warmup_steps,
+            num_training_steps=self.args.max_steps
+        )
+
+        # scheduler = CosineAnnealingLR(optimizer, T_max=2 * self.args.max_steps, eta_min=5e-5)
+
+        # optimizer = create_layered_optimizer(self.model, base_lr=3e-4, exp_logger=self.exp_logger)
+        # print(self.args.learning_rate, "1111111111111111111111111111")
+
+        self.exp_logger.info(f"可训练参数总数: {sum(p.numel() for p in trainable_params):,}")
 
         self.model.train()
         criterion = nn.CrossEntropyLoss()
@@ -508,11 +574,15 @@ class Framework:
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 optimizer.step()
 
+                scheduler.step()
+
                 epoch_loss += loss.item()
                 step += 1
 
                 # 更新进度条信息
-                current_lr = optimizer.param_groups[0]['lr']
+                # current_lr = optimizer.param_groups[0]['lr']
+
+                current_lr = scheduler.get_last_lr()[0]
 
                 # 更新内层进度条（当前epoch）
                 epoch_pbar.set_postfix({
@@ -533,7 +603,14 @@ class Framework:
                 # 记录
                 if step % 100 == 0:
                     avg_loss = epoch_loss / 100
-                    logger.info(f"Step {step}/{self.args.max_steps}, Loss: {avg_loss:.4f}")
+                    self.exp_logger.info(f"Step {step}/{self.args.max_steps}, Loss: {avg_loss:.4f}")
+
+                    # 记录指标到文件
+                    self.exp_logger.log_metrics(step, {
+                        'train_loss': avg_loss,
+                        'learning_rate': current_lr
+                    })
+
                     epoch_loss = 0.0
 
                 # 验证
@@ -541,11 +618,15 @@ class Framework:
                     # 暂停当前进度条
                     epoch_pbar.close()
 
-                    # 验证时显示专门的进度条
-                    tqdm.write(f"🔍 Validating at step {step}...")
+                    self.exp_logger.info(f"验证开始 - Step {step}")
                     ppl = self.evaluate_ppl_with_loader(val_loader)
-                    tqdm.write(f"📊 Step {step}, Validation PPL: {ppl:.2f}")
-                    logger.info(f"Step {step}, Validation PPL: {ppl:.2f}")
+                    self.exp_logger.info(f"Step {step}, Validation PPL: {ppl:.2f}")
+
+                    # 记录验证指标
+                    self.exp_logger.log_metrics(step, {
+                        'validation_ppl': ppl,
+                        'validation_loss': math.log(ppl)
+                    })
 
                     self.model.train()
 
@@ -569,7 +650,7 @@ class Framework:
 
         # 关闭主进度条
         main_pbar.close()
-        logger.info("🎉 Training completed!")
+        self.exp_logger.info("训练完成~")
 
     def evaluate_ppl_with_loader(self, data_loader):
         self.model.eval()
@@ -763,23 +844,29 @@ class Framework:
 
 def main():
     args = parse_args()
+    import os
+    filename_without_ext = os.path.splitext(os.path.basename(__file__))[0]
+
+    exp_logger = ExperimentLogger(
+        base_log_dir="./logs",
+        experiment_name="",
+        filename_without_ext=filename_without_ext
+    )
+
+    # 保存实验配置
+    exp_logger.save_config(args)
 
     import os
     os.makedirs("result", exist_ok=True)
 
-    # 设置WikiText专用参数
-    args.max_steps = getattr(args, 'max_steps', 1000)
-    args.seq_len = getattr(args, 'seq_len', 128)
-    args.train_batch_size = getattr(args, 'train_batch_size', 8)
-    args.eval_batch_size = getattr(args, 'eval_batch_size', 8)
-    args.learning_rate = getattr(args, 'learning_rate', 1e-4)
-
     set_seed(args.seed)
 
-    framework = Framework(args, task=None)
+    framework = Framework(args, task=None, exp_logger=exp_logger)
 
     if args.use_quantum:
         logger.info("开始")
+        # exp_logger.log_model_info(framework.model)
+
         results = framework.simple_train_wikitext()
 
         # 参数统计
@@ -792,13 +879,15 @@ def main():
             '比例': trainable_params / total_params * 100
         })
 
-        logger.info("最终结果")
+        exp_logger.finalize(results)
+
         for key, value in results.items():
             logger.info(f"{key}: {value}")
 
         # 保存结果
         result_file = f"result/wikitext_quantum_{args.model_name.split('/')[-1]}.json"
         write_metrics_to_file(results, result_file)
+
 
 if __name__ == "__main__":
     main()

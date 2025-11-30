@@ -40,39 +40,35 @@ val_sample_ratio = 0.05
 
 
 def create_qnode(q_device, n_qubits, enable_gpu_quantum=True):
-    if enable_gpu_quantum and q_device == "lightning.gpu":
-        try:
-            dev = qml.device('lightning.gpu', wires=n_qubits)
-            use_gpu = True
-        except Exception as e:
-            dev = qml.device("default.qubit", wires=n_qubits)
-            use_gpu = False
-    else:
-        dev = qml.device(q_device, wires=n_qubits)
-        use_gpu = False
+    dev = qml.device("default.qubit", wires=n_qubits)
+    use_gpu = False
 
     # 微分
     diff_method = "backprop"
-
+    
     @qml.qnode(dev, interface="torch", diff_method=diff_method)
     def qffn_qnode(inputs, weights):
         if torch.is_complex(inputs):
             inputs = inputs.real
+            # print('inputs', inputs.shape)
         if torch.is_complex(weights):
             weights = weights.real
 
         qml.templates.AngleEmbedding(inputs, wires=range(n_qubits))
 
-        for i in range(n_qubits):
-            qml.RX(weights[i, 0], wires=i)
-            qml.RY(weights[i, 1], wires=i)
-            qml.RZ(weights[i, 2], wires=i)
+        for j in range(3):
 
-        for i in range(n_qubits):
-            qml.CNOT(wires=[i, (i + 1) % n_qubits])
+            for i in range(n_qubits):
+                qml.RY(inputs[0][i], wires=i)
+                qml.RX(weights[i, 0], wires=i)
+                qml.RY(weights[i, 1], wires=i)
+                qml.RZ(weights[i, 2], wires=i)
 
-        for i in range(n_qubits):
-            qml.Rot(weights[i, 3], weights[i, 4], weights[i, 5], wires=i)
+            for i in range(n_qubits):
+                qml.CNOT(wires=[i, (i + 1) % n_qubits])
+
+            for i in range(n_qubits):
+                qml.Rot(weights[i, 3], weights[i, 4], weights[i, 5], wires=i)
 
         measurements = [qml.expval(qml.PauliZ(i)) for i in range(n_qubits)]
         return measurements
@@ -104,13 +100,16 @@ class QuantumFFN(nn.Module):
 
         # 输入投影
         x_proj = self.proj_in(x)
-
+        # print("self.use_gpu_quantum:",self.use_gpu_quantum)
         if self.use_gpu_quantum:
             # GPU
             flat_x = x_proj.view(-1, self.n_qubits)
+            print('flat_x', flat_x.shape)    
             try:
                 # GPU
                 q_out = self.quantum_layer(flat_x)
+                print('q_out', q_out)
+                print('q_out', q_out.shape)
 
                 if torch.is_complex(q_out):
                     q_out = q_out.real
@@ -150,7 +149,7 @@ def check_quantum_gpu_support():
         import cupy
         print("✅ CuPy 可用")
     except ImportError:
-        print("张辰浩安装CuPy，否则lightning.gpu 不可用")
+        print("张宸浩安装CuPy，否则lightning.gpu 不可用")
         return False
 
     try:
@@ -180,7 +179,7 @@ class OurArguments(TrainingArguments):
     quantum_ffn_strategy: str = "full"
     train_quantum_projections: bool = True
 
-    max_steps: int = 100000
+    max_steps: int = 200000
     train_batch_size: int = 2
     eval_batch_size: int = 2
     learning_rate: float = 5e-5

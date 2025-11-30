@@ -30,28 +30,23 @@ import torch.nn as nn
 # path = "./models"
 # wikitext_path = "./data/wikitext/wikitext-2-raw-v1"
 # q = "default.qubit"
+# diff = "backprop"
 
 device111 = "cuda"
 name = "/home/zhangchenhao/project/pretrained_model/Opt"
 wikitext_path = "/home/zhangchenhao/project/dfq_fine_tuning/data/wikitext/wikitext-2-raw-v1"
 q = "lightning.gpu"
+diff = "parameter-shift"
 
 val_sample_ratio = 0.05
 
+
 def create_qnode(q_device, n_qubits, enable_gpu_quantum=True):
-    if enable_gpu_quantum and q_device == "lightning.gpu":
-        try:
-            dev = qml.device('lightning.gpu', wires=n_qubits)
-            use_gpu = True
-        except Exception as e:
-            dev = qml.device("default.qubit", wires=n_qubits)
-            use_gpu = False
-    else:
-        dev = qml.device(q_device, wires=n_qubits)
-        use_gpu = False
+    dev = qml.device(q, wires=n_qubits)
+    use_gpu = True
 
     # 微分
-    diff_method = "backprop"
+    diff_method = diff
 
     @qml.qnode(dev, interface="torch", diff_method=diff_method)
     def qffn_qnode(inputs, weights):
@@ -78,6 +73,7 @@ def create_qnode(q_device, n_qubits, enable_gpu_quantum=True):
 
     return qffn_qnode, use_gpu
 
+
 class QuantumFFN(nn.Module):
     def __init__(self, d_model, n_qubits, q_device="lightning.gpu", enable_gpu_quantum=True):
         super().__init__()
@@ -97,48 +93,23 @@ class QuantumFFN(nn.Module):
 
     def forward(self, x):
         orig_shape = x.shape[:-1]
-        original_device = x.device
-        original_dtype = x.dtype
 
         # 输入投影
         x_proj = self.proj_in(x)
 
-        if self.use_gpu_quantum:
-            # GPU
-            flat_x = x_proj.view(-1, self.n_qubits)
-            try:
-                # GPU
-                q_out = self.quantum_layer(flat_x)
+        # GPU
+        flat_x = x_proj.view(-1, self.n_qubits)
+        # GPU
+        q_out = self.quantum_layer(flat_x)
 
-                if torch.is_complex(q_out):
-                    q_out = q_out.real
-
-            except Exception as e:
-                print(f"GPU失败，回到CPU: {e}")
-                # 回到CPU
-                flat_x_cpu = flat_x.cpu().float()
-                q_out_cpu = self.quantum_layer(flat_x_cpu)
-
-                if torch.is_complex(q_out_cpu):
-                    q_out_cpu = q_out_cpu.real
-
-                q_out = q_out_cpu.to(device=original_device, dtype=original_dtype)
-        else:
-            # CPU
-            flat_x = x_proj.view(-1, self.n_qubits)
-            x_proj_cpu = flat_x.cpu().float()
-
-            q_out_cpu = self.quantum_layer(x_proj_cpu)
-
-            if torch.is_complex(q_out_cpu):
-                q_out_cpu = q_out_cpu.real
-
-            q_out = q_out_cpu.to(device=original_device, dtype=original_dtype)
+        if torch.is_complex(q_out):
+            q_out = q_out.real
 
         # 输出投影
         out = self.proj_out(q_out)
 
         return out.view(*orig_shape, self.d_model)
+
 
 def check_quantum_gpu_support():
     print("检查是否支持量子GPU？？？")
@@ -165,6 +136,7 @@ def check_quantum_gpu_support():
         print(f"Lightning.gpu 不能使用: {e}")
         return False
 
+
 @dataclass
 class OurArguments(TrainingArguments):
     # 量子相关参数
@@ -176,7 +148,7 @@ class OurArguments(TrainingArguments):
     quantum_ffn_strategy: str = "full"
     train_quantum_projections: bool = True
 
-    max_steps: int = 1000
+    max_steps: int = 100000
     train_batch_size: int = 2
     eval_batch_size: int = 2
     learning_rate: float = 5e-5
@@ -212,6 +184,7 @@ class OurArguments(TrainingArguments):
     non_diff: bool = False
     save_on_interrupt: bool = False
 
+
 def parse_args():
     """解析命令行参数的函数"""
     # 创建HuggingFace的参数解析器，使用我们自定义的参数类
@@ -220,6 +193,7 @@ def parse_args():
     args = parser.parse_args_into_dataclasses()[0]
     # 返回解析后的参数对象
     return args
+
 
 def set_seed(seed: int):
     """设置所有相关库的随机种子以确保实验可重复性"""
@@ -233,6 +207,7 @@ def set_seed(seed: int):
     torch.cuda.manual_seed_all(seed)
     # 设置Transformers库的随机种子
     transformers.set_seed(seed)
+
 
 class Framework:
     def __init__(self, args, task):
@@ -377,7 +352,7 @@ class Framework:
 
         # 加载数据集
         wikitext = load_dataset(wikitext_path)
-        
+
         # 取部分数据用于训练（节省时间）
         # train_dataset_raw = load_dataset("wikitext", "wikitext-2-v1", split="train")
         train_dataset_raw = wikitext["train"]
@@ -453,21 +428,12 @@ class Framework:
         with count_time("Loading model"):
             config = AutoConfig.from_pretrained(self.args.model_name)
 
-
             model = AutoModelForCausalLM.from_pretrained(
                 self.args.model_name,
                 config=config,
                 torch_dtype=torch.float32,  # 强制float32
-                # torch_dtype=torch.float16, 
+                # torch_dtype=torch.float16,
             )
-
-            # model = AutoModelForCausalLM.from_pretrained(
-            #     self.args.model_name,
-            #     config=config,
-            #     torch_dtype=torch.bfloat16,
-            #     device_map="auto",
-            #     low_cpu_mem_usage=True,
-            # )
 
             # 移到gpu
             device = torch.device(device111)
@@ -482,6 +448,34 @@ class Framework:
         if torch.cuda.is_available():
             print(f"   - 当前CUDA设备: {torch.cuda.current_device()}")
             print(f"   - GPU名称: {torch.cuda.get_device_name()}")
+
+        train_tokenized, val_tokenized, test_tokenized = self.load_wikitext_data()
+
+        train_dataset, val_dataset, test_dataset = self.create_lm_datasets(
+            train_tokenized, val_tokenized, test_tokenized,
+            seq_len=self.args.seq_len
+        )
+
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=self.args.train_batch_size,
+            shuffle=True
+        )
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=self.args.eval_batch_size
+        )
+        test_loader = DataLoader(
+            test_dataset,
+            batch_size=self.args.eval_batch_size
+        )
+        baseline_ppl = self.evaluate_ppl_with_loader(test_loader)
+        print('测试集的ppl：',baseline_ppl)
+
+        baseline_ppl = self.evaluate_ppl_with_loader(val_loader)
+        print('验证集的ppl：', baseline_ppl)
+
+        sys.exit()
 
         # 量子-经典混合改造
         if self.args.use_quantum:
@@ -838,6 +832,7 @@ class Framework:
 
         return quantum_param_count, classical_param_count
 
+
 def main():
     args = parse_args()
 
@@ -876,6 +871,7 @@ def main():
         # 保存结果
         result_file = f"result/wikitext_quantum_{args.model_name.split('/')[-1]}.json"
         write_metrics_to_file(results, result_file)
+
 
 if __name__ == "__main__":
     main()
