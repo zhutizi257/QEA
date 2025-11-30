@@ -1,7 +1,5 @@
 python = 3.9
 
-pip install -r requirements.txt
-
 
 A6000 python=3.9 cuda11.6
 
